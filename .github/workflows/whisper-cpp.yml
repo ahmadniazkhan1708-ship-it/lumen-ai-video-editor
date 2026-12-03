@@ -1,0 +1,450 @@
+name: whisper.cpp Windows CPU
+
+# Builds whisper.cpp once, from the pinned v1.9.6 commit, and stores the
+# Windows x64 CPU runtime as a workflow artifact. Electron packaging must
+# download this artifact and check SHA256SUMS.txt. It must not compile
+# whisper.cpp again. MSVC output is not bit-identical across runner updates,
+# so this pin is one artifact, not a reproducible rebuild.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  WHISPER_COMMIT: 96ec4d9823e9d0211944172da35f9f29134af990
+  WHISPER_TAG_OBJECT: 00c1630c14fc8fc187aa4c5ae3975d81ac2e6517
+  WHISPER_RELEASE: v1.9.6
+
+jobs:
+  windows-cpu:
+    name: Build pinned whisper.cpp
+    runs-on: windows-latest
+    steps:
+      - name: Check out whisper.cpp at the pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: 96ec4d9823e9d0211944172da35f9f29134af990
+          path: whisper.cpp
+
+      - name: Require that exact commit
+        shell: pwsh
+        run: |
+          $head = (git -C whisper.cpp rev-parse HEAD).Trim().ToLower()
+          if ($head -ne $env:WHISPER_COMMIT) { throw "whisper.cpp HEAD is $head, expected $env:WHISPER_COMMIT" }
+          git -C whisper.cpp status --porcelain
+          if ((git -C whisper.cpp status --porcelain)) { throw "whisper.cpp checkout is dirty" }
+
+      - name: Configure
+        shell: pwsh
+        working-directory: whisper.cpp
+        run: |
+          # Option names verified in CMakeLists.txt and ggml/CMakeLists.txt at this commit.
+          # WHISPER_BUILD_EXAMPLES is ON so the whisper-cli target exists.
+          # WHISPER_BUILD_SERVER does not stop examples/CMakeLists.txt from adding the
+          # server directory; the build below compiles only the whisper-cli target.
+          # WHISPER_SDL2=OFF keeps stream, command, talk-llama and lsp out of the graph.
+          # GGML_NATIVE=OFF with GGML_CPU_ALL_VARIANTS is the CPU configuration this
+          # commit's release workflow uses for x64. MSVC builds the x64, sse42,
+          # sandybridge, haswell, skylakex, cannonlake, cascadelake, icelake and
+          # alderlake variants. ivybridge, piledriver, cooperlake, zen4 and
+          # sapphirerapids are skipped by this commit's MSVC guards.
+          cmake -S . -B build -A x64 `
+            -DWHISPER_BUILD_IS_DEV=OFF `
+            -DWHISPER_BUILD_TESTS=OFF `
+            -DWHISPER_BUILD_EXAMPLES=ON `
+            -DWHISPER_BUILD_SERVER=OFF `
+            -DWHISPER_SDL2=OFF `
+            -DWHISPER_CURL=OFF `
+            -DWHISPER_COREML=OFF `
+            -DWHISPER_OPENVINO=OFF `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_CPU=ON `
+            -DGGML_BLAS=OFF `
+            -DGGML_CUDA=OFF `
+            -DGGML_HIP=OFF `
+            -DGGML_VULKAN=OFF `
+            -DGGML_METAL=OFF `
+            -DGGML_OPENCL=OFF `
+            -DGGML_RPC=OFF `
+            -DGGML_SYCL=OFF `
+            -DGGML_OPENMP=ON `
+            -DGGML_OPENMP_FETCH=OFF `
+            -DGGML_BUILD_TESTS=OFF `
+            -DGGML_BUILD_EXAMPLES=OFF
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+
+      - name: Build whisper-cli
+        shell: pwsh
+        working-directory: whisper.cpp
+        run: |
+          cmake --build build --config Release --target whisper-cli
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
+
+      - name: Stage the runtime and write the manifest
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path whisper.cpp/build/bin/Release).Path
+          $cli = Join-Path $root "whisper-cli.exe"
+          if (-not (Test-Path -LiteralPath $cli)) { throw "whisper-cli.exe was not produced at $cli" }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $install) { throw "Visual Studio C++ tools were not found" }
+          $dumpbin = Get-ChildItem "$install\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe was not found" }
+
+          # Index only executables and DLLs. A repeated leaf name cannot be staged flat.
+          $built = @{}
+          Get-ChildItem $root -Recurse -File | Where-Object { $_.Extension -match '^(?i)\.(dll|exe)$' } | ForEach-Object {
+            $key = $_.Name.ToLower()
+            if ($built.ContainsKey($key) -and ($built[$key].FullName -ne $_.FullName)) {
+              throw "Two build outputs share the filename $($_.Name): $($built[$key].FullName) and $($_.FullName)"
+            }
+            $built[$key] = $_
+          }
+
+          function Find-Local([string]$name) {
+            $key = $name.ToLower()
+            if ($built.ContainsKey($key)) { return $built[$key] }
+            return $null
+          }
+
+          function Add-Unique([System.Collections.Generic.List[string]]$list, [string]$value) {
+            foreach ($item in $list) { if ($item -ieq $value) { return } }
+            $list.Add($value)
+          }
+
+          # Positive identification only. An unknown missing DLL fails the job.
+          function Test-WindowsSystem([string]$name) {
+            $n = $name.ToLower()
+            if ($n -like "api-ms-win-*.dll" -or $n -like "ext-ms-*.dll") { return $true }
+            $known = @(
+              "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll",
+              "advapi32.dll", "shell32.dll", "ole32.dll", "oleaut32.dll", "combase.dll",
+              "ws2_32.dll", "bcrypt.dll", "bcryptprimitives.dll", "crypt32.dll", "cryptbase.dll",
+              "cryptsp.dll", "wintrust.dll", "secur32.dll", "shlwapi.dll", "version.dll",
+              "winmm.dll", "imm32.dll", "setupapi.dll", "cfgmgr32.dll", "ucrtbase.dll",
+              "dbghelp.dll", "imagehlp.dll", "psapi.dll", "rpcrt4.dll", "sechost.dll",
+              "normaliz.dll", "iphlpapi.dll", "dnsapi.dll", "mswsock.dll", "nsi.dll",
+              "wldap32.dll", "winhttp.dll", "urlmon.dll", "wininet.dll", "comdlg32.dll",
+              "comctl32.dll", "dwmapi.dll", "uxtheme.dll", "propsys.dll", "shcore.dll",
+              "authz.dll", "userenv.dll", "profapi.dll", "msvcrt.dll", "oleacc.dll",
+              "clbcatq.dll", "mpr.dll", "powrprof.dll", "pdh.dll", "ncrypt.dll", "dpapi.dll"
+            )
+            return $known -contains $n
+          }
+
+          function Test-MsvcRuntime([string]$name) {
+            $n = $name.ToLower()
+            return ($n -like "vcruntime*.dll") -or ($n -like "msvcp*.dll") -or ($n -like "vcomp*.dll")
+          }
+
+          function Dependents([string]$path) {
+            $text = & $dumpbin.FullName /DEPENDENTS $path
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $path" }
+            $names = New-Object System.Collections.Generic.List[string]
+            $in = $false
+            foreach ($line in $text) {
+              if ($line -match "dependencies:") { $in = $true; continue }
+              if ($in -and $line -match "Summary") { break }
+              if ($in -and $line -match "(?i)^\s+(\S+\.dll)\s*$") { $names.Add($Matches[1]) }
+            }
+            if (-not $in) { throw "dumpbin did not report a dependency list for $path" }
+            return $names
+          }
+
+          $ship = New-Object System.Collections.Generic.List[string]
+          $seen = @{}
+          $system = New-Object System.Collections.Generic.List[string]
+          $msvc = New-Object System.Collections.Generic.List[string]
+          $queue = New-Object System.Collections.Generic.Queue[string]
+          $queue.Enqueue($cli)
+
+          # CPU variants are LoadLibrary'd, so dumpbin on whisper-cli.exe does not name them.
+          # GGML_CPU_ALL_VARIANTS at this commit does not create ggml-cpu.dll. MSVC creates these nine.
+          $expectedVariants = @(
+            "ggml-cpu-x64.dll",
+            "ggml-cpu-sse42.dll",
+            "ggml-cpu-sandybridge.dll",
+            "ggml-cpu-haswell.dll",
+            "ggml-cpu-skylakex.dll",
+            "ggml-cpu-cannonlake.dll",
+            "ggml-cpu-cascadelake.dll",
+            "ggml-cpu-icelake.dll",
+            "ggml-cpu-alderlake.dll"
+          )
+          $missingVariants = New-Object System.Collections.Generic.List[string]
+          foreach ($variant in $expectedVariants) {
+            $local = Find-Local $variant
+            if ($local) { $queue.Enqueue($local.FullName) }
+            else { $missingVariants.Add($variant) }
+          }
+          if ($missingVariants.Count -gt 0) {
+            throw "Missing MSVC CPU variant DLL(s): $($missingVariants -join ', '). This configuration does not produce ggml-cpu.dll."
+          }
+
+          while ($queue.Count -gt 0) {
+            $path = $queue.Dequeue()
+            $key = $path.ToLower()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $leaf = Split-Path $path -Leaf
+            if (Test-MsvcRuntime $leaf) { Add-Unique $msvc $leaf }
+            else { $ship.Add($path) }
+            foreach ($dep in (Dependents $path)) {
+              if (Test-MsvcRuntime $dep) { Add-Unique $msvc $dep; continue }
+              $local = Find-Local $dep
+              if ($local) { $queue.Enqueue($local.FullName); continue }
+              if (Test-WindowsSystem $dep) { Add-Unique $system $dep; continue }
+              throw "Unresolved dependency '$dep' imported by '$path'. It is not under build/bin/Release and is not a known Windows system or MSVC runtime DLL."
+            }
+          }
+
+          $names = @($ship | ForEach-Object { Split-Path $_ -Leaf })
+          foreach ($required in @("whisper-cli.exe", "whisper.dll", "ggml.dll", "ggml-base.dll")) {
+            if (-not ($names | Where-Object { $_ -ieq $required })) { throw "Required runtime file was not found: $required" }
+          }
+          foreach ($variant in $expectedVariants) {
+            if (-not ($names | Where-Object { $_ -ieq $variant })) { throw "Expected MSVC CPU variant was not staged: $variant" }
+          }
+
+          # GGML_OPENMP=ON only requests find_package(OpenMP). This commit writes
+          # GGML_OPENMP_ENABLED:INTERNAL=ON when that find succeeds, and OFF plus a
+          # warning when it does not. The DLL names are not in the CMake source.
+          $cachePath = "whisper.cpp/build/CMakeCache.txt"
+          if (-not (Test-Path -LiteralPath $cachePath)) { throw "CMakeCache.txt was not found at $cachePath" }
+          $cacheLines = @(Get-Content -LiteralPath $cachePath)
+          function Get-CacheValue([string]$name) {
+            $hits = @($cacheLines | Where-Object { $_ -match "^$([regex]::Escape($name)):" })
+            if ($hits.Count -gt 1) { throw "CMakeCache.txt contains $($hits.Count) entries for $name" }
+            if ($hits.Count -eq 0) { return $null }
+            $eq = $hits[0].IndexOf("=")
+            if ($eq -lt 0) { throw "CMakeCache.txt entry is malformed: $($hits[0])" }
+            return $hits[0].Substring($eq + 1).Trim()
+          }
+          $openmpRequested = Get-CacheValue "GGML_OPENMP"
+          $openmpFetch = Get-CacheValue "GGML_OPENMP_FETCH"
+          $openmpEnabled = Get-CacheValue "GGML_OPENMP_ENABLED"
+          if ($openmpRequested -ne "ON" -or $openmpFetch -ne "OFF") {
+            throw "CMake cache does not match the requested OpenMP configuration (GGML_OPENMP=$openmpRequested, GGML_OPENMP_FETCH=$openmpFetch)."
+          }
+          if ($openmpEnabled -ne "ON") {
+            throw "OpenMP was not detected. CMakeCache.txt has GGML_OPENMP_ENABLED=$openmpEnabled. This commit sets that INTERNAL entry to ON only after find_package(OpenMP) succeeds, and to OFF when it warns that OpenMP was not found. GGML_OPENMP=ON does not by itself select a runtime DLL."
+          }
+          $openmpCNames = Get-CacheValue "OpenMP_C_LIB_NAMES"
+          $openmpCxxNames = Get-CacheValue "OpenMP_CXX_LIB_NAMES"
+          if ($openmpCNames -and $openmpCxxNames -and ($openmpCNames -ne $openmpCxxNames)) {
+            throw "OpenMP C library '$openmpCNames' and C++ library '$openmpCxxNames' differ, so one runtime DLL cannot be established."
+          }
+          $openmpLibNames = $openmpCxxNames
+          if (-not $openmpLibNames) { $openmpLibNames = $openmpCNames }
+          if (-not $openmpLibNames) {
+            throw "GGML_OPENMP_ENABLED is ON but CMakeCache.txt has neither OpenMP_C_LIB_NAMES nor OpenMP_CXX_LIB_NAMES. The OpenMP runtime DLL cannot be established."
+          }
+          if ($openmpLibNames -match ";") {
+            throw "OpenMP library list '$openmpLibNames' names more than one library. This workflow will not guess which runtime DLL that requires."
+          }
+          $openmpLibrary = Get-CacheValue "OpenMP_$($openmpLibNames)_LIBRARY"
+          if (-not $openmpLibrary) {
+            throw "CMakeCache.txt has OpenMP_*_LIB_NAMES=$openmpLibNames but no OpenMP_${openmpLibNames}_LIBRARY entry. The OpenMP runtime DLL cannot be established."
+          }
+          $openmpStem = [System.IO.Path]::GetFileNameWithoutExtension($openmpLibrary).ToLower()
+          $vcr = @($msvc | Where-Object { $_ -like "vcruntime*.dll" })
+          $vcomp = @($msvc | Where-Object { $_ -like "vcomp*.dll" -and $_ -notlike "vcompd*.dll" })
+          if ($openmpStem -ne "vcomp") {
+            throw "OpenMP is enabled through '$openmpLibrary' (OpenMP_*_LIB_NAMES=$openmpLibNames). That is not the MSVC vcomp import library, so this workflow will not assume VCOMP140.dll or any other runtime DLL name. Observed MSVC runtime imports: $($msvc -join ', ')."
+          }
+          if ($vcomp.Count -lt 1) {
+            throw "CMake linked the MSVC OpenMP import library '$openmpLibrary', but dumpbin reported no VCOMP*.dll import. VCOMP140.dll is not assumed from GGML_OPENMP=ON. Observed MSVC runtime imports: $($msvc -join ', ')."
+          }
+          # CMP0091 is OLD for this top-level project. MSBuild uses each target's
+          # Release|x64 ClCompile/RuntimeLibrary, not CMAKE_MSVC_RUNTIME_LIBRARY
+          # or the global C/C++ flag cache entries.
+          $ReleaseCondition = "'$(Configuration)|$(Platform)'=='Release|x64'"
+          $OtherConfigurations = @(
+            "'$(Configuration)|$(Platform)'=='Debug|x64'",
+            "'$(Configuration)|$(Platform)'=='MinSizeRel|x64'",
+            "'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'"
+          )
+          function Get-ReleaseRuntimeLibrary([string]$vcxproj) {
+            [xml]$xml = Get-Content -LiteralPath $vcxproj
+            $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+            $ns.AddNamespace("m", "http://schemas.microsoft.com/developer/msbuild/2003")
+            $groups = @($xml.SelectNodes("/m:Project/m:ItemDefinitionGroup", $ns) | Where-Object {
+              $_.GetAttribute("Condition") -eq $ReleaseCondition
+            })
+            if ($groups.Count -ne 1) {
+              throw "Expected one Release|x64 ItemDefinitionGroup in ${vcxproj}, found $($groups.Count)."
+            }
+            $targetNodes = @($groups[0].SelectNodes("m:ClCompile/m:RuntimeLibrary", $ns))
+            if ($targetNodes.Count -ne 1) {
+              throw "Expected one target ClCompile/RuntimeLibrary in the Release|x64 group of ${vcxproj}, found $($targetNodes.Count)."
+            }
+            $targetCondition = $targetNodes[0].GetAttribute("Condition")
+            if ($targetCondition -and $targetCondition -ne $ReleaseCondition) {
+              throw "Target RuntimeLibrary condition '$targetCondition' is not the Release|x64 group condition in ${vcxproj}."
+            }
+            $targetRuntime = $targetNodes[0].InnerText.Trim()
+            if (-not $targetRuntime) {
+              throw "Release|x64 RuntimeLibrary is empty in ${vcxproj}. An empty value suppresses the toolset default, so the runtime is not established."
+            }
+            foreach ($file in $xml.SelectNodes("/m:Project/m:ItemGroup/m:ClCompile[@Include]", $ns)) {
+              $fileCondition = $file.GetAttribute("Condition")
+              if ($fileCondition) {
+                if ($OtherConfigurations -contains $fileCondition) { continue }
+                if ($fileCondition -ne $ReleaseCondition) {
+                  throw "ClCompile '$($file.GetAttribute('Include'))' has condition '$fileCondition', which does not unambiguously include or exclude Release|x64, in ${vcxproj}."
+                }
+              }
+              foreach ($rtl in $file.SelectNodes("m:RuntimeLibrary", $ns)) {
+                $condition = $rtl.GetAttribute("Condition")
+                if ($OtherConfigurations -contains $condition) { continue }
+                if ($condition -and $condition -ne $ReleaseCondition) {
+                  throw "RuntimeLibrary condition '$condition' on '$($file.GetAttribute('Include'))' is ambiguous for Release|x64 in ${vcxproj}."
+                }
+                $override = $rtl.InnerText.Trim()
+                if (-not $override -or $override -ne $targetRuntime) {
+                  throw "Release runtime for '$($file.GetAttribute('Include'))' is '$override', while the target RuntimeLibrary is '$targetRuntime', in ${vcxproj}."
+                }
+              }
+            }
+            return $targetRuntime
+          }
+          $projectForShipped = @{
+            "whisper-cli.exe" = "whisper.cpp/build/examples/cli/whisper-cli.vcxproj"
+            "whisper.dll"     = "whisper.cpp/build/src/whisper.vcxproj"
+            "ggml.dll"        = "whisper.cpp/build/ggml/src/ggml.vcxproj"
+            "ggml-base.dll"   = "whisper.cpp/build/ggml/src/ggml-base.vcxproj"
+          }
+          foreach ($variant in $expectedVariants) {
+            $stem = [System.IO.Path]::GetFileNameWithoutExtension($variant)
+            $projectForShipped[$variant] = "whisper.cpp/build/ggml/src/$stem.vcxproj"
+          }
+          $runtimeByTarget = [ordered]@{}
+          foreach ($path in $ship) {
+            $leaf = Split-Path $path -Leaf
+            if (-not $projectForShipped.ContainsKey($leaf)) {
+              throw "No explicit vcxproj mapping for staged file $leaf."
+            }
+            $project = $projectForShipped[$leaf]
+            if (-not (Test-Path -LiteralPath $project)) { throw "Mapped project was not generated: $project" }
+            $runtimeByTarget[$leaf] = Get-ReleaseRuntimeLibrary $project
+          }
+          $distinct = @($runtimeByTarget.Values | Sort-Object -Unique)
+          $runtimeDetail = ($runtimeByTarget.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "; "
+          if ($distinct.Count -ne 1) {
+            throw "Packaged targets do not share one Release runtime: $runtimeDetail"
+          }
+          $selectedRuntime = $distinct[0]
+          if ($selectedRuntime -eq "MultiThreadedDLL") {
+            if ($vcr.Count -lt 1) {
+              throw "Every packaged target has RuntimeLibrary=MultiThreadedDLL, but dumpbin reported no VCRUNTIME*.dll import. Observed MSVC runtime imports: $($msvc -join ', ')."
+            }
+          } elseif ($selectedRuntime -eq "MultiThreaded") {
+            throw "Every packaged target has RuntimeLibrary=MultiThreaded for Release|x64 ($runtimeDetail). This workflow does not invent or bundle DLL runtime dependencies for the static CRT."
+          } else {
+            throw "Release|x64 RuntimeLibrary is '$selectedRuntime' ($runtimeDetail), which does not establish the DLL or static MSVC runtime."
+          }
+          $crtSourceRecorded = "Release|x64 ClCompile/RuntimeLibrary=$selectedRuntime. $runtimeDetail"
+
+          $stage = Join-Path (Get-Location) "stage"
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          foreach ($path in $ship) { Copy-Item $path (Join-Path $stage (Split-Path $path -Leaf)) }
+          foreach ($file in (Get-ChildItem $stage -File)) {
+            if (Test-MsvcRuntime $file.Name) { throw "Microsoft runtime DLL was staged: $($file.Name)" }
+          }
+          Copy-Item whisper.cpp/LICENSE (Join-Path $stage "LICENSE.whisper.cpp.txt")
+
+          $meta = [ordered]@{
+            upstream = "https://github.com/ggml-org/whisper.cpp"
+            release = $env:WHISPER_RELEASE
+            commit = $env:WHISPER_COMMIT
+            annotatedTag = $env:WHISPER_TAG_OBJECT
+            runner = $env:RUNNER_OS
+            runnerImage = $env:ImageVersion
+            cmake = [ordered]@{
+              generator = "Visual Studio"
+              arch = "x64"
+              config = "Release"
+              target = "whisper-cli"
+              WHISPER_BUILD_IS_DEV = "OFF"
+              WHISPER_BUILD_TESTS = "OFF"
+              WHISPER_BUILD_EXAMPLES = "ON"
+              WHISPER_BUILD_SERVER = "OFF"
+              WHISPER_SDL2 = "OFF"
+              WHISPER_CURL = "OFF"
+              WHISPER_COREML = "OFF"
+              WHISPER_OPENVINO = "OFF"
+              BUILD_SHARED_LIBS = "ON"
+              GGML_NATIVE = "OFF"
+              GGML_BACKEND_DL = "ON"
+              GGML_CPU_ALL_VARIANTS = "ON"
+              GGML_CPU = "ON"
+              GGML_BLAS = "OFF"
+              GGML_CUDA = "OFF"
+              GGML_HIP = "OFF"
+              GGML_VULKAN = "OFF"
+              GGML_METAL = "OFF"
+              GGML_OPENCL = "OFF"
+              GGML_RPC = "OFF"
+              GGML_SYCL = "OFF"
+              GGML_OPENMP = "ON"
+              GGML_OPENMP_FETCH = "OFF"
+              GGML_BUILD_TESTS = "OFF"
+              GGML_BUILD_EXAMPLES = "OFF"
+            }
+            shipped = @($names + @("LICENSE.whisper.cpp.txt", "build-metadata.json") | Sort-Object -Unique)
+            systemImports = @($system | Sort-Object -Unique)
+            msvcRuntimeImports = @($msvc | Sort-Object -Unique)
+            openmpCache = [ordered]@{
+              GGML_OPENMP = $openmpRequested
+              GGML_OPENMP_FETCH = $openmpFetch
+              GGML_OPENMP_ENABLED = $openmpEnabled
+              OpenMP_LIB_NAMES = $openmpLibNames
+              library = $openmpLibrary
+            }
+            vcxprojRuntime = $runtimeByTarget
+            msvcCrt = $crtSourceRecorded
+            vcRedistributable = "Not bundled. msvcRuntimeImports lists every dumpbin import matching VCRUNTIME*.dll, MSVCP*.dll, or VCOMP*.dll. GGML_OPENMP_ENABLED is the detection result in CMakeCache.txt. A VCOMP*.dll import is required only because that cache links the vcomp import library, and the observed filename is not assumed to be VCOMP140.dll. vcxprojRuntime lists each packaged target's Release|x64 ClCompile/RuntimeLibrary. A VCRUNTIME*.dll import is required only when every target reads MultiThreadedDLL. MSVCP*.dll is recorded when imported and is not inferred. Microsoft runtime DLLs are not bundled. A target Windows machine may need the Microsoft Visual C++ Redistributable. This workflow does not test a machine without it."
+            note = "Independent rebuilds on a newer runner image may not hash the same. Package jobs must use this artifact and SHA256SUMS.txt."
+          }
+          $metaPath = Join-Path $stage "build-metadata.json"
+          $meta | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 $metaPath
+
+          $sums = foreach ($file in (Get-ChildItem $stage -File | Sort-Object Name)) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($file.Name)"
+          }
+          $sumPath = Join-Path $stage "SHA256SUMS.txt"
+          $sums | Set-Content -Encoding utf8 $sumPath
+
+          Write-Host "Staged:"
+          Get-ChildItem $stage -File | ForEach-Object { Write-Host $_.Name }
+          Write-Host "System imports not staged:"
+          $system | Sort-Object -Unique | ForEach-Object { Write-Host $_ }
+          Write-Host "OpenMP cache: GGML_OPENMP_ENABLED=$openmpEnabled library=$openmpLibrary"
+          Write-Host "MSVC vcxproj runtime: $runtimeDetail"
+          Write-Host "MSVC runtime imports not staged:"
+          $msvc | Sort-Object -Unique | ForEach-Object { Write-Host $_ }
+
+      - name: Package the artifact
+        shell: pwsh
+        run: |
+          $zip = "whisper-cpp-v1.9.6-96ec4d98-windows-x64-cpu.zip"
+          Compress-Archive -Path stage/* -DestinationPath $zip
+          if (-not (Test-Path $zip)) { throw "ZIP was not created" }
+
+      - name: Upload the pinned build
+        uses: actions/upload-artifact@v4
+        with:
+          name: whisper-cpp-v1.9.6-96ec4d98-windows-x64-cpu
+          path: whisper-cpp-v1.9.6-96ec4d98-windows-x64-cpu.zip
+          retention-days: 90
+          if-no-files-found: error
