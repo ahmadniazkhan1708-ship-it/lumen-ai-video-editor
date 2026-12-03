@@ -267,11 +267,11 @@ jobs:
           # CMP0091 is OLD for this top-level project. MSBuild uses each target's
           # Release|x64 ClCompile/RuntimeLibrary, not CMAKE_MSVC_RUNTIME_LIBRARY
           # or the global C/C++ flag cache entries.
-          $ReleaseCondition = "'$(Configuration)|$(Platform)'=='Release|x64'"
+          $ReleaseCondition = "'`$(Configuration)|`$(Platform)'=='Release|x64'"
           $OtherConfigurations = @(
-            "'$(Configuration)|$(Platform)'=='Debug|x64'",
-            "'$(Configuration)|$(Platform)'=='MinSizeRel|x64'",
-            "'$(Configuration)|$(Platform)'=='RelWithDebInfo|x64'"
+            "'`$(Configuration)|`$(Platform)'=='Debug|x64'",
+            "'`$(Configuration)|`$(Platform)'=='MinSizeRel|x64'",
+            "'`$(Configuration)|`$(Platform)'=='RelWithDebInfo|x64'"
           )
           function Get-ReleaseRuntimeLibrary([string]$vcxproj) {
             [xml]$xml = Get-Content -LiteralPath $vcxproj
